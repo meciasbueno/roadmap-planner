@@ -1,0 +1,52 @@
+# OS noise
+.DS_Store
+Thumbs.db
+desktop.ini
+ehthumbs.db
+$RECYCLE.BIN/
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*.swn
+*~
+.history/
+
+# Node (caso futuramente seja usado)
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.pnp.*
+
+# Logs
+*.log
+logs/
+
+# Env / secrets
+.env
+.env.local
+.env.*.local
+
+# Claude Code: config local da máquina não vai pro repo,
+# mas a config compartilhada (.claude/settings.json) pode ir.
+.claude/
+
+# Build / dist (se vier a existir no futuro)
+dist/
+build/
+out/
+
+# Debug / screenshots avulsos usados pra reportar issues
+problem*.png
+debug*.png
+*.tmp
+
+# Arquivos de bloqueio do sistema operacional
+*.lock
+
+# Banco de dados local (arquivos JSON com dados da aplicação)
+database/

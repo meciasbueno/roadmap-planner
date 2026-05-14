@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="pt-BR" data-theme="light">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Roadmap Planner — Planejamento de Engenharia</title>
+    <meta
+      name="description"
+      content="Aplicação visual para planejamento de roadmap de engenharia de software"
+    />
+
+    <link
+      rel="preconnect"
+      href="https://fonts.googleapis.com"
+    />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500;600&display=swap"
+      rel="stylesheet"
+    />
+
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+      tailwind.config = { darkMode: 'class' };
+    </script>
+
+    <script src="https://cdn.jsdelivr.net/npm/dayjs@1.11.10/dayjs.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dayjs@1.11.10/plugin/weekOfYear.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dayjs@1.11.10/plugin/isSameOrAfter.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dayjs@1.11.10/plugin/isSameOrBefore.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dayjs@1.11.10/plugin/customParseFormat.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dayjs@1.11.10/plugin/advancedFormat.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dayjs@1.11.10/plugin/duration.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/dayjs@1.11.10/locale/pt-br.js"></script>
+
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/sortablejs@1.15.0/Sortable.min.js"></script>
+    <script src="https://unpkg.com/lucide@latest/dist/umd/lucide.min.js"></script>
+
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <aside class="sidebar">
+        <div class="sidebar-brand">
+          <div class="sidebar-logo">
+            <i data-lucide="route"></i>
+          </div>
+          <div class="sidebar-brand-text">
+            <div class="sidebar-brand-title" id="brand-project-name">
+              Roadmap Planner
+            </div>
+            <div class="sidebar-brand-sub">Engineering Planning</div>
+          </div>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="sidebar-section-title">Planejamento</div>
+          <nav id="main-nav">
+            <a class="nav-item" data-route="dashboard">
+              <i data-lucide="layout-dashboard"></i>
+              <span>Dashboard</span>
+            </a>
+            <a class="nav-item" data-route="features">
+              <i data-lucide="layers"></i>
+              <span>Features</span>
+              <span class="nav-item-badge" id="nav-features-count">0</span>
+            </a>
+            <a class="nav-item" data-route="tasks">
+              <i data-lucide="list-checks"></i>
+              <span>Tarefas</span>
+              <span class="nav-item-badge" id="nav-tasks-count">0</span>
+            </a>
+            <a class="nav-item" data-route="timeline">
+              <i data-lucide="gantt-chart-square"></i>
+              <span>Timeline</span>
+            </a>
+            <a class="nav-item" data-route="capacity">
+              <i data-lucide="activity"></i>
+              <span>Capacidade</span>
+            </a>
+          </nav>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="sidebar-section-title">Estrutura</div>
+          <nav>
+            <a class="nav-item" data-route="squad">
+              <i data-lucide="users"></i>
+              <span>Squad</span>
+              <span class="nav-item-badge" id="nav-devs-count">0</span>
+            </a>
+          </nav>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="sidebar-section-title">Sistema</div>
+          <nav>
+            <a class="nav-item" data-route="settings">
+              <i data-lucide="settings-2"></i>
+              <span>Configurações</span>
+            </a>
+          </nav>
+        </div>
+
+        <div class="sidebar-bottom">
+          <span>v1.0.0</span>
+          <button class="theme-toggle" id="theme-toggle" title="Alternar tema">
+            <i data-lucide="sun"></i>
+          </button>
+        </div>
+      </aside>
+
+      <main class="main-content">
+        <header class="topbar">
+          <div>
+            <div class="view-title" id="view-title">Dashboard</div>
+            <div class="view-subtitle" id="view-subtitle">Visão geral do roadmap</div>
+          </div>
+
+          <div class="topbar-actions">
+            <div class="search-bar" id="global-search-wrap" style="display:none">
+              <i data-lucide="search"></i>
+              <input
+                type="text"
+                placeholder="Buscar tarefas..."
+                id="global-search"
+              />
+            </div>
+
+            <button class="btn btn-ghost" id="storage-btn" title="Persistência em disco">
+              <i data-lucide="hard-drive"></i>
+              <span id="storage-label">Conectar pasta</span>
+            </button>
+
+            <button class="btn btn-ghost btn-icon" id="export-btn" title="Exportar dados">
+              <i data-lucide="download"></i>
+            </button>
+            <button class="btn btn-ghost btn-icon" id="import-btn" title="Importar dados">
+              <i data-lucide="upload"></i>
+            </button>
+            <input type="file" id="import-file" accept="application/json" style="display:none" />
+
+            <button class="btn btn-primary" id="primary-action">
+              <i data-lucide="plus"></i>
+              <span id="primary-action-label">Nova tarefa</span>
+            </button>
+          </div>
+        </header>
+
+        <div id="view-container"></div>
+      </main>
+    </div>
+
+    <div id="modal-root"></div>
+    <div id="toast-root"></div>
+
+    <script src="app.js"></script>
+  </body>
+</html>
