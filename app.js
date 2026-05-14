@@ -2364,6 +2364,7 @@
                 ? `<button class="btn btn-primary" id="btn-storage-connect"><i data-lucide="folder-open"></i>${Storage.handle ? 'Reconectar pasta' : 'Conectar pasta de dados'}</button>`
                 : `<button class="btn btn-secondary" id="btn-storage-save"><i data-lucide="save"></i>Salvar agora</button>
                    <button class="btn btn-secondary" id="btn-storage-reload"><i data-lucide="refresh-cw"></i>Recarregar do disco</button>
+                   <button class="btn btn-secondary" id="btn-storage-change"><i data-lucide="folder-sync"></i>Alterar pasta</button>
                    <button class="btn btn-danger" id="btn-storage-disconnect"><i data-lucide="unplug"></i>Desconectar</button>`
               }
             </div>
@@ -2445,6 +2446,8 @@
         toast('Recarregado do disco', 'success');
       }
     });
+    const btnChange = vc.querySelector('#btn-storage-change');
+    if (btnChange) btnChange.addEventListener('click', onChangeFolder);
     const btnDisconnect = vc.querySelector('#btn-storage-disconnect');
     if (btnDisconnect) btnDisconnect.addEventListener('click', () => {
       confirmDialog(
@@ -3109,6 +3112,38 @@
     if (Array.isArray(disk.developers)) state.developers = disk.developers;
     if (Array.isArray(disk.tasks)) state.tasks = disk.tasks;
     validateState();
+  }
+
+  async function onChangeFolder() {
+    if (!Storage.supported()) {
+      toast('Use Chrome ou Edge para alterar a pasta de dados.', 'warning', 4500);
+      return;
+    }
+    confirmDialog(
+      'Alterar pasta de dados?',
+      'Você vai escolher uma nova pasta. Se ela já contiver arquivos JSON do Roadmap, os dados em memória serão substituídos pelo conteúdo dela. Se estiver vazia, os dados atuais serão salvos na nova pasta. A pasta antiga permanece intacta no disco.',
+      async () => {
+        const prevName = Storage.folderName;
+        const ok = await Storage.pickFolder();
+        if (!ok) return;
+        const disk = await Storage.readAll();
+        const hasData = !!disk && (
+          (disk.settings && Object.keys(disk.settings).length) ||
+          (Array.isArray(disk.features) && disk.features.length) ||
+          (Array.isArray(disk.developers) && disk.developers.length) ||
+          (Array.isArray(disk.tasks) && disk.tasks.length)
+        );
+        if (hasData) {
+          applyDiskData(disk);
+          toast(`Pasta alterada para ${Storage.folderName}/ — dados carregados do disco`, 'success', 4500);
+        } else {
+          await Storage.writeAll();
+          toast(`Pasta alterada para ${Storage.folderName}/ — dados atuais salvos na nova pasta`, 'success', 4500);
+        }
+        render();
+      },
+      { confirmLabel: 'Escolher pasta', danger: false }
+    );
   }
 
   async function onStorageButtonClick() {
