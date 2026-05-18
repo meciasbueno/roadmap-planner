@@ -2346,6 +2346,19 @@
         </div>
 
         <div class="card mt-4" style="padding:28px;">
+          <div class="card-title mb-3" style="font-size:15px;">Atualizações</div>
+          <p class="text-muted text-sm mb-3" style="margin-top:0;">
+            Baixa a última versão do app diretamente do GitHub
+            (<code style="background:var(--bg-overlay); padding:1px 6px; border-radius:4px; font-size:11.5px;">${escapeHtml(Updater.REPO)}</code>)
+            e sobrescreve os arquivos da aplicação. Seus dados em <code>database/</code> não são afetados.
+          </p>
+          <div class="flex-row gap-2" style="flex-wrap:wrap;">
+            <button class="btn btn-secondary" id="btn-app-update"><i data-lucide="download-cloud"></i>Atualizar aplicação</button>
+            <a class="btn btn-ghost" href="https://github.com/${Updater.REPO}" target="_blank" rel="noopener"><i data-lucide="external-link"></i>Ver no GitHub</a>
+          </div>
+        </div>
+
+        <div class="card mt-4" style="padding:28px;">
           <div class="card-title mb-3" style="font-size:15px;">Persistência em disco</div>
           ${Storage.supported() ? `
             <div style="background:var(--bg-elevated); border:1px solid var(--border-soft); border-radius:11px; padding:14px 16px; margin-bottom:14px; display:flex; align-items:center; gap:14px;">
@@ -2464,6 +2477,9 @@
 
     vc.querySelector('#btn-export-data').addEventListener('click', exportData);
     vc.querySelector('#btn-import-data').addEventListener('click', () => document.getElementById('import-file').click());
+
+    const updBtn = vc.querySelector('#btn-app-update');
+    if (updBtn) updBtn.addEventListener('click', openAppUpdateModal);
     vc.querySelector('#btn-reset-data').addEventListener('click', () => {
       confirmDialog('Restaurar dados padrão?', 'Todos os dados atuais serão substituídos pelos dados de exemplo.', () => {
         state.settings = { ...DEFAULT_SETTINGS };
@@ -3568,6 +3584,259 @@
   }
 
   // ============================================================================
+  // APP SELF-UPDATE (from GitHub)
+  // ============================================================================
+  // Downloads the latest version of the app from the public GitHub repo and
+  // writes the files into a user-picked folder via the File System Access API.
+  // The folder handle is cached in the same IndexedDB store under a different
+  // key so the user only picks the folder once.
+  // Excludes: database/ (user data), .claude/ (local agent config), .git/.
+  // ============================================================================
+
+  const Updater = {
+    REPO: 'meciasbueno/roadmap-planner',
+    BRANCH: 'main',
+    HANDLE_KEY: 'app-folder',
+    handle: null,
+
+    async _openIDB() {
+      return new Promise((resolve, reject) => {
+        const req = indexedDB.open('roadmap-planner-handles', 1);
+        req.onupgradeneeded = () => req.result.createObjectStore('handles');
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+      });
+    },
+
+    async _idbGet() {
+      try {
+        const db = await this._openIDB();
+        return await new Promise((resolve) => {
+          const tx = db.transaction('handles', 'readonly');
+          const req = tx.objectStore('handles').get(this.HANDLE_KEY);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => resolve(null);
+        });
+      } catch { return null; }
+    },
+
+    async _idbPut(handle) {
+      try {
+        const db = await this._openIDB();
+        return await new Promise((resolve) => {
+          const tx = db.transaction('handles', 'readwrite');
+          tx.objectStore('handles').put(handle, this.HANDLE_KEY);
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+        });
+      } catch { return false; }
+    },
+
+    async _verifyPermission(handle, withGesture) {
+      const opts = { mode: 'readwrite' };
+      if ((await handle.queryPermission(opts)) === 'granted') return true;
+      if (withGesture && (await handle.requestPermission(opts)) === 'granted') return true;
+      return false;
+    },
+
+    async resume() {
+      const handle = await this._idbGet();
+      if (!handle) return null;
+      if (await this._verifyPermission(handle, false)) {
+        this.handle = handle;
+        return handle;
+      }
+      return null;
+    },
+
+    async pickFolder() {
+      if (typeof window.showDirectoryPicker !== 'function') {
+        throw new Error('Navegador não suporta File System Access API. Use Chrome ou Edge.');
+      }
+      const handle = await window.showDirectoryPicker({ mode: 'readwrite', id: 'roadmap-planner-app' });
+      if (!(await this._verifyPermission(handle, true))) {
+        throw new Error('Permissão negada para gravar na pasta.');
+      }
+      this.handle = handle;
+      await this._idbPut(handle);
+      return handle;
+    },
+
+    // Sanity check — confirms the chosen folder actually contains the app so
+    // the user doesn't accidentally write app files into Downloads/Documents.
+    async verifyAppFolder(handle) {
+      try {
+        await handle.getFileHandle('index.html');
+        await handle.getFileHandle('app.js');
+        return true;
+      } catch { return false; }
+    },
+
+    shouldSkip(path) {
+      return path.startsWith('database/')
+        || path.startsWith('.claude/')
+        || path.startsWith('.git/');
+    },
+
+    async fetchLatestCommit() {
+      const url = `https://api.github.com/repos/${this.REPO}/commits/${this.BRANCH}`;
+      const res = await fetch(url, { headers: { 'Accept': 'application/vnd.github+json' } });
+      if (!res.ok) throw new Error('Falha ao consultar GitHub (HTTP ' + res.status + ')');
+      return await res.json();
+    },
+
+    async fetchFileTree() {
+      const url = `https://api.github.com/repos/${this.REPO}/git/trees/${this.BRANCH}?recursive=1`;
+      const res = await fetch(url, { headers: { 'Accept': 'application/vnd.github+json' } });
+      if (!res.ok) throw new Error('Falha ao listar arquivos (HTTP ' + res.status + ')');
+      const data = await res.json();
+      if (data.truncated) console.warn('GitHub tree truncated — repo too large for single API call');
+      return (data.tree || []).filter((t) => t.type === 'blob');
+    },
+
+    async downloadFile(path) {
+      const url = `https://raw.githubusercontent.com/${this.REPO}/${this.BRANCH}/${path}`;
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`Falha ao baixar ${path} (HTTP ${res.status})`);
+      return await res.blob();
+    },
+
+    async _getDirHandle(root, segments) {
+      let h = root;
+      for (const seg of segments) {
+        h = await h.getDirectoryHandle(seg, { create: true });
+      }
+      return h;
+    },
+
+    async writeFile(path, blob) {
+      const parts = path.split('/');
+      const fileName = parts.pop();
+      const dir = await this._getDirHandle(this.handle, parts);
+      const fh = await dir.getFileHandle(fileName, { create: true });
+      const writable = await fh.createWritable();
+      await writable.write(blob);
+      await writable.close();
+    },
+
+    async updateAll(onProgress) {
+      if (!this.handle) throw new Error('Pasta da aplicação não selecionada.');
+      const all = await this.fetchFileTree();
+      const files = all.filter((f) => !this.shouldSkip(f.path));
+      let i = 0;
+      for (const f of files) {
+        if (onProgress) onProgress({ current: i, total: files.length, path: f.path });
+        const blob = await this.downloadFile(f.path);
+        await this.writeFile(f.path, blob);
+        i++;
+      }
+      if (onProgress) onProgress({ current: files.length, total: files.length, path: '' });
+      return { count: files.length };
+    },
+  };
+
+  function openAppUpdateModal() {
+    const body = `
+      <p style="font-size:13px; color:var(--text-secondary); margin:0 0 12px; line-height:1.55;">
+        Esta ação baixa a última versão do app do repositório
+        <code style="background:var(--bg-overlay); padding:2px 7px; border-radius:5px; font-size:12px;">${escapeHtml(Updater.REPO)}</code>
+        no branch <strong>${escapeHtml(Updater.BRANCH)}</strong> e <strong>sobrescreve</strong> os arquivos da aplicação na pasta escolhida.
+      </p>
+      <ul style="font-size:12.5px; color:var(--text-secondary); margin:0 0 16px; padding-left:18px; line-height:1.7;">
+        <li>Aponte a pasta <strong>da aplicação</strong> (onde estão <code>index.html</code> e <code>app.js</code>) — não a pasta de dados.</li>
+        <li>A pasta <code>database/</code> (seus dados) <strong>não</strong> é tocada.</li>
+        <li>Após concluir, recarregue a página para usar a nova versão.</li>
+      </ul>
+      <div id="upd-info" style="background:var(--bg-elevated); border:1px solid var(--border-soft); border-radius:10px; padding:12px 14px; margin-bottom:12px; font-size:12px; color:var(--text-muted);">
+        Consultando GitHub...
+      </div>
+      <div id="upd-progress" style="display:none;">
+        <div style="display:flex; justify-content:space-between; font-size:12px; color:var(--text-muted); margin-bottom:6px;">
+          <span id="upd-status">Preparando...</span>
+          <span id="upd-count">0 / 0</span>
+        </div>
+        <div class="progress-bar"><div class="progress-bar-fill" id="upd-bar" style="width:0%; background:var(--accent);"></div></div>
+        <div id="upd-current" style="font-size:11.5px; color:var(--text-muted); margin-top:8px; font-family:'JetBrains Mono', monospace; min-height:14px; word-break:break-all;"></div>
+      </div>
+    `;
+
+    const footer = `
+      <button class="btn btn-ghost" data-close="1">Cancelar</button>
+      <button class="btn btn-primary" id="upd-start">
+        <i data-lucide="download"></i>Escolher pasta e atualizar
+      </button>
+    `;
+
+    showModal('Atualizar aplicação', body, {
+      size: 'lg',
+      footerHtml: footer,
+      onMount: async (modal) => {
+        const info = modal.querySelector('#upd-info');
+
+        try {
+          const c = await Updater.fetchLatestCommit();
+          const sha = (c.sha || '').slice(0, 7);
+          const msg = ((c.commit && c.commit.message) || '').split('\n')[0];
+          const author = (c.commit && c.commit.author && c.commit.author.name) || '';
+          const date = c.commit && c.commit.author && c.commit.author.date;
+          info.innerHTML = `
+            <div style="font-weight:600; color:var(--text-primary); margin-bottom:4px;">Último commit: <code>${escapeHtml(sha)}</code></div>
+            <div>${escapeHtml(msg)}</div>
+            <div style="margin-top:4px; font-size:11px;">${escapeHtml(author)} · ${date ? dayjs(date).format('DD/MM/YYYY HH:mm') : ''}</div>
+          `;
+        } catch (e) {
+          info.innerHTML = `<span style="color:#fb7185;">Não foi possível consultar o GitHub: ${escapeHtml(e.message)}</span>`;
+        }
+
+        const startBtn = modal.querySelector('#upd-start');
+        startBtn.addEventListener('click', async () => {
+          startBtn.disabled = true;
+          try {
+            let handle = await Updater.resume();
+            if (!handle) handle = await Updater.pickFolder();
+            else if (!(await Updater._verifyPermission(handle, true))) handle = await Updater.pickFolder();
+
+            const looksRight = await Updater.verifyAppFolder(handle);
+            if (!looksRight) {
+              const ok = window.confirm(
+                'A pasta escolhida não parece conter o app (index.html / app.js não encontrados).\n\nDeseja continuar mesmo assim?'
+              );
+              if (!ok) { startBtn.disabled = false; return; }
+            }
+
+            modal.querySelector('#upd-progress').style.display = '';
+            const bar = modal.querySelector('#upd-bar');
+            const cnt = modal.querySelector('#upd-count');
+            const cur = modal.querySelector('#upd-current');
+            const sta = modal.querySelector('#upd-status');
+            sta.textContent = 'Baixando arquivos...';
+
+            const result = await Updater.updateAll(({ current, total, path }) => {
+              const pct = total ? Math.round((current / total) * 100) : 0;
+              bar.style.width = pct + '%';
+              cnt.textContent = `${current} / ${total}`;
+              cur.textContent = path || 'Concluído';
+            });
+
+            sta.textContent = 'Atualização concluída';
+            cur.textContent = `${result.count} arquivo(s) atualizado(s).`;
+            startBtn.disabled = false;
+            startBtn.innerHTML = '<i data-lucide="refresh-cw"></i>Recarregar agora';
+            startBtn.onclick = () => location.reload();
+            refreshIcons();
+            toast(`App atualizado: ${result.count} arquivo(s)`, 'success', 4500);
+          } catch (e) {
+            startBtn.disabled = false;
+            startBtn.innerHTML = '<i data-lucide="download"></i>Tentar novamente';
+            refreshIcons();
+            if (e.name !== 'AbortError') toast('Erro: ' + e.message, 'error', 6000);
+          }
+        });
+      },
+    });
+  }
+
+  // ============================================================================
   // INIT
   // ============================================================================
 
@@ -3642,6 +3911,10 @@
     // azure devops importer
     const azureBtn = document.getElementById('azure-import-btn');
     if (azureBtn) azureBtn.addEventListener('click', openAzureImportModal);
+
+    // app self-update
+    const updateBtn = document.getElementById('app-update-btn');
+    if (updateBtn) updateBtn.addEventListener('click', openAppUpdateModal);
 
     render();
     refreshIcons();
