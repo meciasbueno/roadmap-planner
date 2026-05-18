@@ -3027,6 +3027,547 @@
   }
 
   // ============================================================================
+  // AZURE DEVOPS IMPORT
+  // ============================================================================
+  // Imports Features (and their child User Stories / Tasks) from Azure DevOps
+  // via the REST API. Two-step UX:
+  //   1) Connection + filter modal (PAT, org, project, optional team, filters).
+  //   2) Selection modal with checkboxes per feature/story, defaulted to ON.
+  // PAT is never persisted — only the non-sensitive config is cached in
+  // localStorage so the user doesn't retype org/project on every import.
+  // ============================================================================
+
+  const AZURE_CONFIG_KEY = 'roadmap-planner-azure-config';
+
+  const AzureDevOps = {
+    loadConfig() {
+      try { return JSON.parse(localStorage.getItem(AZURE_CONFIG_KEY)) || {}; }
+      catch { return {}; }
+    },
+
+    saveConfig(cfg) {
+      // PAT is intentionally stripped before persisting.
+      const { pat, ...safe } = cfg;
+      try { localStorage.setItem(AZURE_CONFIG_KEY, JSON.stringify(safe)); } catch {}
+    },
+
+    authHeader(pat) {
+      return 'Basic ' + btoa(':' + pat);
+    },
+
+    normalizeOrg(input) {
+      return String(input || '')
+        .trim()
+        .replace(/^https?:\/\//, '')
+        .replace(/\/+$/, '')
+        .replace(/^dev\.azure\.com\//, '')
+        .replace(/\.visualstudio\.com$/, '');
+    },
+
+    teamScopedUrl(cfg) {
+      const org = this.normalizeOrg(cfg.organization);
+      const proj = encodeURIComponent(cfg.project);
+      const base = `https://dev.azure.com/${org}/${proj}`;
+      return cfg.team ? `${base}/${encodeURIComponent(cfg.team)}` : base;
+    },
+
+    orgUrl(cfg) {
+      return `https://dev.azure.com/${this.normalizeOrg(cfg.organization)}`;
+    },
+
+    escapeWiql(s) {
+      return String(s).replace(/'/g, "''");
+    },
+
+    buildWiql({ project, area, iteration, tag, state, types }) {
+      const where = [`[System.TeamProject] = '${this.escapeWiql(project)}'`];
+      if (types && types.length) {
+        const list = types.map((t) => `'${this.escapeWiql(t)}'`).join(', ');
+        where.push(`[System.WorkItemType] IN (${list})`);
+      }
+      if (state) where.push(`[System.State] = '${this.escapeWiql(state)}'`);
+      if (area) where.push(`[System.AreaPath] UNDER '${this.escapeWiql(area)}'`);
+      if (iteration) where.push(`[System.IterationPath] UNDER '${this.escapeWiql(iteration)}'`);
+      if (tag) where.push(`[System.Tags] CONTAINS '${this.escapeWiql(tag)}'`);
+      return `SELECT [System.Id] FROM workitems WHERE ${where.join(' AND ')} ORDER BY [System.Id]`;
+    },
+
+    async fetchJson(url, options) {
+      let res;
+      try {
+        res = await fetch(url, options);
+      } catch (e) {
+        // Most common cause from a browser: CORS or DNS / network failure.
+        throw new Error('Falha de rede ou CORS — verifique organização e PAT.');
+      }
+      const text = await res.text();
+      if (!res.ok) {
+        let msg = `HTTP ${res.status}`;
+        try { const j = JSON.parse(text); if (j.message) msg = j.message; } catch {}
+        if (res.status === 401 || res.status === 203) msg = 'PAT inválido ou sem permissão (escopo Work Items - Read).';
+        if (res.status === 404) msg = 'Organização ou projeto não encontrado.';
+        throw new Error(msg);
+      }
+      try { return JSON.parse(text); }
+      catch { throw new Error('Resposta inválida do Azure DevOps.'); }
+    },
+
+    async queryFeatureIds(cfg) {
+      const wiql = this.buildWiql({
+        project: cfg.project,
+        area: cfg.area,
+        iteration: cfg.iteration,
+        tag: cfg.tag,
+        state: cfg.state,
+        types: ['Feature'],
+      });
+      const url = `${this.teamScopedUrl(cfg)}/_apis/wit/wiql?api-version=7.0`;
+      const data = await this.fetchJson(url, {
+        method: 'POST',
+        headers: {
+          'Authorization': this.authHeader(cfg.pat),
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ query: wiql }),
+      });
+      return (data.workItems || []).map((w) => w.id);
+    },
+
+    async getWorkItemsBatch(cfg, ids, withRelations) {
+      if (!ids.length) return [];
+      const out = [];
+      const url = `${this.orgUrl(cfg)}/_apis/wit/workitemsbatch?api-version=7.0`;
+      const fields = [
+        'System.Id', 'System.Title', 'System.WorkItemType', 'System.State',
+        'System.Tags', 'System.AreaPath', 'System.IterationPath',
+        'System.Description', 'System.AssignedTo', 'Microsoft.VSTS.Scheduling.Effort',
+        'Microsoft.VSTS.Scheduling.OriginalEstimate',
+      ];
+      // The batch endpoint caps at 200 ids per call.
+      for (let i = 0; i < ids.length; i += 200) {
+        const slice = ids.slice(i, i + 200);
+        const body = { ids: slice, fields };
+        if (withRelations) { body.$expand = 'relations'; delete body.fields; }
+        const data = await this.fetchJson(url, {
+          method: 'POST',
+          headers: {
+            'Authorization': this.authHeader(cfg.pat),
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(body),
+        });
+        out.push(...(data.value || []));
+      }
+      return out;
+    },
+
+    extractChildIds(item) {
+      if (!item.relations) return [];
+      const out = [];
+      for (const r of item.relations) {
+        if (r.rel !== 'System.LinkTypes.Hierarchy-Forward') continue;
+        const m = String(r.url || '').match(/\/(\d+)$/);
+        if (m) out.push(Number(m[1]));
+      }
+      return out;
+    },
+
+    // Orchestrates: WIQL → features with relations → batch fetch children.
+    async fetchFeaturesAndChildren(cfg) {
+      const ids = await this.queryFeatureIds(cfg);
+      if (!ids.length) return { features: [], childrenByFeature: {} };
+      const features = await this.getWorkItemsBatch(cfg, ids, true);
+
+      const allChildIds = new Set();
+      const childIdsByFeature = {};
+      for (const f of features) {
+        const cids = this.extractChildIds(f);
+        childIdsByFeature[f.id] = cids;
+        cids.forEach((id) => allChildIds.add(id));
+      }
+
+      const children = allChildIds.size
+        ? await this.getWorkItemsBatch(cfg, Array.from(allChildIds), false)
+        : [];
+      const byId = {};
+      children.forEach((c) => { byId[c.id] = c; });
+
+      const childrenByFeature = {};
+      for (const f of features) {
+        childrenByFeature[f.id] = (childIdsByFeature[f.id] || [])
+          .map((id) => byId[id])
+          .filter(Boolean);
+      }
+      return { features, childrenByFeature };
+    },
+  };
+
+  // Maps an Azure DevOps state to one of our local statuses (best-effort).
+  function mapAzureState(s) {
+    const v = String(s || '').toLowerCase();
+    if (['done', 'closed', 'completed', 'resolved'].includes(v)) return 'Finalizado';
+    if (['active', 'in progress', 'doing', 'committed'].includes(v)) return 'Em andamento';
+    if (['blocked', 'on hold'].includes(v)) return 'Bloqueado';
+    if (['testing', 'in review', 'review', 'ready for test'].includes(v)) return 'Em teste';
+    return 'Pendente';
+  }
+
+  // Azure DevOps returns rich-text descriptions as HTML — flatten to plain text.
+  function stripHtml(html) {
+    if (!html) return '';
+    const div = document.createElement('div');
+    div.innerHTML = html;
+    return (div.textContent || '').replace(/\s+\n/g, '\n').trim();
+  }
+
+  function openAzureImportModal() {
+    const cfg = AzureDevOps.loadConfig();
+
+    const body = `
+      <p class="text-muted text-xs" style="margin:0 0 16px;">
+        Importa Features (e suas User Stories/Tasks filhas) do Azure DevOps via REST API.
+        O PAT é usado apenas em memória — não é salvo em disco nem no navegador.
+      </p>
+      <div class="form-row">
+        <label class="form-label">
+          Personal Access Token (PAT) <span class="form-label-hint">obrigatório · escopo: Work Items (Read)</span>
+        </label>
+        <input class="form-input" id="az-pat" type="password" autocomplete="off" placeholder="Cole aqui seu PAT do Azure DevOps">
+        <p class="text-muted text-xs" style="margin:6px 0 0;">
+          Criar em: User Settings → Personal Access Tokens → New Token → Scopes: <strong>Work Items (Read)</strong>.
+        </p>
+      </div>
+      <div class="form-grid">
+        <div class="form-row">
+          <label class="form-label">Organização <span class="form-label-hint">obrigatório</span></label>
+          <input class="form-input" id="az-org" type="text" value="${escapeHtml(cfg.organization || '')}" placeholder="ex.: contoso">
+        </div>
+        <div class="form-row">
+          <label class="form-label">Projeto <span class="form-label-hint">obrigatório</span></label>
+          <input class="form-input" id="az-project" type="text" value="${escapeHtml(cfg.project || '')}" placeholder="ex.: MyProject">
+        </div>
+      </div>
+      <div class="form-row">
+        <label class="form-label">Board / Time <span class="form-label-hint">opcional</span></label>
+        <input class="form-input" id="az-team" type="text" value="${escapeHtml(cfg.team || '')}" placeholder="Nome do time (deixe vazio para o projeto inteiro)">
+      </div>
+
+      <div class="card-title" style="font-size:13px; margin:18px 0 10px; color:var(--text-secondary); text-transform:uppercase; letter-spacing:0.04em;">Filtros</div>
+
+      <div class="form-grid">
+        <div class="form-row">
+          <label class="form-label">State / Status</label>
+          <input class="form-input" id="az-state" type="text" value="${escapeHtml(cfg.state || '')}" placeholder="ex.: Done, Closed, Active">
+        </div>
+        <div class="form-row">
+          <label class="form-label">Tag</label>
+          <input class="form-input" id="az-tag" type="text" value="${escapeHtml(cfg.tag || '')}" placeholder="ex.: 2026-Q2">
+        </div>
+      </div>
+      <div class="form-grid">
+        <div class="form-row">
+          <label class="form-label">Area Path</label>
+          <input class="form-input" id="az-area" type="text" value="${escapeHtml(cfg.area || '')}" placeholder="ex.: MyProject\\Team A">
+        </div>
+        <div class="form-row">
+          <label class="form-label">Iteration Path</label>
+          <input class="form-input" id="az-iteration" type="text" value="${escapeHtml(cfg.iteration || '')}" placeholder="ex.: MyProject\\Sprint 25">
+        </div>
+      </div>
+      <p class="text-muted text-xs" style="margin:0;">
+        Filtros são opcionais e combinados com AND. Area/Iteration usam o operador <code>UNDER</code> (incluem sub-pastas).
+        Tag usa <code>CONTAINS</code> (combina parcialmente).
+      </p>
+    `;
+
+    const footer = `
+      <button class="btn btn-ghost" data-close="1">Cancelar</button>
+      <button class="btn btn-primary" id="az-search"><i data-lucide="search"></i>Buscar Features</button>
+    `;
+
+    showModal('Importar do Azure DevOps', body, {
+      size: 'lg',
+      footerHtml: footer,
+      onMount: (modal) => {
+        modal.querySelector('#az-pat').focus();
+        const searchBtn = modal.querySelector('#az-search');
+
+        const doSearch = async () => {
+          const next = {
+            pat: modal.querySelector('#az-pat').value.trim(),
+            organization: modal.querySelector('#az-org').value.trim(),
+            project: modal.querySelector('#az-project').value.trim(),
+            team: modal.querySelector('#az-team').value.trim(),
+            state: modal.querySelector('#az-state').value.trim(),
+            tag: modal.querySelector('#az-tag').value.trim(),
+            area: modal.querySelector('#az-area').value.trim(),
+            iteration: modal.querySelector('#az-iteration').value.trim(),
+          };
+          if (!next.pat) return toast('Informe o PAT', 'error');
+          if (!next.organization) return toast('Informe a organização', 'error');
+          if (!next.project) return toast('Informe o projeto', 'error');
+
+          AzureDevOps.saveConfig(next);
+
+          const original = searchBtn.innerHTML;
+          searchBtn.disabled = true;
+          searchBtn.innerHTML = '<i data-lucide="loader"></i>Buscando...';
+          refreshIcons();
+
+          try {
+            const result = await AzureDevOps.fetchFeaturesAndChildren(next);
+            if (!result.features.length) {
+              toast('Nenhuma feature encontrada com os filtros informados.', 'warning', 4500);
+              searchBtn.disabled = false;
+              searchBtn.innerHTML = original;
+              refreshIcons();
+              return;
+            }
+            closeModal();
+            openAzureSelectionModal(result, next);
+          } catch (e) {
+            searchBtn.disabled = false;
+            searchBtn.innerHTML = original;
+            refreshIcons();
+            toast('Erro: ' + e.message, 'error', 6000);
+          }
+        };
+
+        searchBtn.addEventListener('click', doSearch);
+        modal.querySelectorAll('input').forEach((inp) => {
+          inp.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') { e.preventDefault(); doSearch(); }
+          });
+        });
+      },
+    });
+  }
+
+  function openAzureSelectionModal({ features, childrenByFeature }, cfg) {
+    // Per-feature toggle and per-child toggle, all defaulted to checked.
+    const sel = {};
+    for (const f of features) {
+      sel[f.id] = { checked: true, children: {} };
+      (childrenByFeature[f.id] || []).forEach((c) => { sel[f.id].children[c.id] = true; });
+    }
+
+    const totals = () => {
+      let f = 0, s = 0;
+      for (const v of Object.values(sel)) {
+        if (v.checked) {
+          f++;
+          for (const on of Object.values(v.children)) if (on) s++;
+        }
+      }
+      return { f, s };
+    };
+
+    const renderFeatureRow = (f) => {
+      const children = childrenByFeature[f.id] || [];
+      const stateLbl = f.fields['System.State'] || '';
+      const tagsLbl = f.fields['System.Tags'] || '';
+      const iterLbl = (f.fields['System.IterationPath'] || '').split('\\').pop();
+      return `
+        <div class="az-feature-item" data-feature-id="${f.id}" style="border:1px solid var(--border-soft); border-radius:10px; margin-bottom:10px; overflow:hidden; background:var(--bg-surface);">
+          <div style="display:flex; align-items:center; gap:10px; padding:10px 12px;">
+            <input type="checkbox" class="az-feature-cb" data-feature-id="${f.id}" ${sel[f.id].checked ? 'checked' : ''} style="accent-color:var(--accent); width:16px; height:16px; flex-shrink:0;">
+            <div style="flex:1; min-width:0;">
+              <div style="display:flex; align-items:center; gap:8px; font-weight:600; color:var(--text-primary); font-size:13px;">
+                <span class="task-id">${f.id}</span>
+                <span style="overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(f.fields['System.Title'] || '')}</span>
+              </div>
+              <div style="display:flex; flex-wrap:wrap; gap:6px 10px; margin-top:4px; font-size:11px; color:var(--text-muted);">
+                <span>State: <strong style="color:var(--text-secondary);">${escapeHtml(stateLbl)}</strong></span>
+                ${iterLbl ? `<span>Iter: <strong style="color:var(--text-secondary);">${escapeHtml(iterLbl)}</strong></span>` : ''}
+                ${tagsLbl ? `<span>Tags: <strong style="color:var(--text-secondary);">${escapeHtml(tagsLbl)}</strong></span>` : ''}
+                <span>${children.length} item(ns) filho(s)</span>
+              </div>
+            </div>
+            ${children.length ? `
+              <button type="button" class="task-action az-toggle" data-feature-id="${f.id}" title="Expandir filhos" style="flex-shrink:0;">
+                <i data-lucide="chevron-down"></i>
+              </button>
+            ` : ''}
+          </div>
+          ${children.length ? `
+            <div class="az-children" data-feature-id="${f.id}" style="display:none; border-top:1px solid var(--border-soft); padding:6px; background:var(--bg-elevated);">
+              ${children.map((c) => `
+                <label class="dep-option" style="padding-left:36px;">
+                  <input type="checkbox" class="az-child-cb" data-feature-id="${f.id}" data-child-id="${c.id}" ${sel[f.id].children[c.id] ? 'checked' : ''}>
+                  <span class="task-id">${c.id}</span>
+                  <span style="flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${escapeHtml(c.fields['System.Title'] || '')}</span>
+                  <span style="font-size:11px; color:var(--text-muted);">${escapeHtml(c.fields['System.WorkItemType'] || '')} · ${escapeHtml(c.fields['System.State'] || '')}</span>
+                </label>
+              `).join('')}
+            </div>
+          ` : ''}
+        </div>
+      `;
+    };
+
+    const init = totals();
+    const bodyHtml = `
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 14px; background:var(--bg-elevated); border:1px solid var(--border-soft); border-radius:10px; margin-bottom:14px;">
+        <div style="font-size:13px; color:var(--text-secondary);">
+          <strong id="az-sum-f" style="color:var(--text-primary);">${init.f}</strong> de ${features.length} feature(s) ·
+          <strong id="az-sum-s" style="color:var(--text-primary);">${init.s}</strong> item(ns) filho(s)
+        </div>
+        <div class="flex-row gap-2">
+          <button class="btn btn-ghost btn-sm" id="az-all" type="button"><i data-lucide="check-square"></i>Tudo</button>
+          <button class="btn btn-ghost btn-sm" id="az-none" type="button"><i data-lucide="square"></i>Nada</button>
+        </div>
+      </div>
+      <div id="az-list" style="max-height:55vh; overflow-y:auto; padding-right:4px;">
+        ${features.map(renderFeatureRow).join('')}
+      </div>
+    `;
+
+    const footer = `
+      <button class="btn btn-ghost" id="az-back" type="button"><i data-lucide="arrow-left"></i>Voltar</button>
+      <button class="btn btn-ghost" data-close="1">Cancelar</button>
+      <button class="btn btn-primary" id="az-confirm"><i data-lucide="download"></i>Importar selecionadas</button>
+    `;
+
+    showModal(`Selecionar features — ${features.length} encontrada(s)`, bodyHtml, {
+      size: 'lg',
+      footerHtml: footer,
+      onMount: (modal) => {
+        const updateSum = () => {
+          const t = totals();
+          modal.querySelector('#az-sum-f').textContent = t.f;
+          modal.querySelector('#az-sum-s').textContent = t.s;
+        };
+
+        modal.querySelectorAll('.az-toggle').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const fid = btn.dataset.featureId;
+            const list = modal.querySelector(`.az-children[data-feature-id="${fid}"]`);
+            if (!list) return;
+            const open = list.style.display !== 'none';
+            list.style.display = open ? 'none' : 'block';
+            btn.innerHTML = `<i data-lucide="${open ? 'chevron-down' : 'chevron-up'}"></i>`;
+            refreshIcons();
+          });
+        });
+
+        modal.querySelectorAll('.az-feature-cb').forEach((cb) => {
+          cb.addEventListener('change', () => {
+            sel[cb.dataset.featureId].checked = cb.checked;
+            updateSum();
+          });
+        });
+
+        modal.querySelectorAll('.az-child-cb').forEach((cb) => {
+          cb.addEventListener('change', () => {
+            sel[cb.dataset.featureId].children[cb.dataset.childId] = cb.checked;
+            updateSum();
+          });
+        });
+
+        modal.querySelector('#az-all').addEventListener('click', () => {
+          for (const v of Object.values(sel)) {
+            v.checked = true;
+            Object.keys(v.children).forEach((k) => { v.children[k] = true; });
+          }
+          modal.querySelectorAll('.az-feature-cb, .az-child-cb').forEach((cb) => (cb.checked = true));
+          updateSum();
+        });
+
+        modal.querySelector('#az-none').addEventListener('click', () => {
+          for (const v of Object.values(sel)) {
+            v.checked = false;
+            Object.keys(v.children).forEach((k) => { v.children[k] = false; });
+          }
+          modal.querySelectorAll('.az-feature-cb, .az-child-cb').forEach((cb) => (cb.checked = false));
+          updateSum();
+        });
+
+        modal.querySelector('#az-back').addEventListener('click', () => {
+          closeModal();
+          openAzureImportModal();
+        });
+
+        modal.querySelector('#az-confirm').addEventListener('click', () => {
+          const t = totals();
+          if (!t.f) return toast('Nenhuma feature selecionada', 'warning');
+          const stats = importAzureSelection(features, childrenByFeature, sel);
+          closeModal();
+          const parts = [`${stats.featuresImported} feature(s)`, `${stats.tasksImported} tarefa(s)`];
+          if (stats.featuresSkipped || stats.tasksSkipped) {
+            parts.push(`${stats.featuresSkipped + stats.tasksSkipped} duplicada(s) ignorada(s)`);
+          }
+          toast('Importado: ' + parts.join(' · '), 'success', 4500);
+          render();
+        });
+      },
+    });
+  }
+
+  // Persists selected features/children into local state. Existing items are
+  // detected by the "[<azureId>] " prefix that we add on import and reused
+  // (children are linked to the existing feature without overwriting it).
+  function importAzureSelection(features, childrenByFeature, sel) {
+    let featuresImported = 0, tasksImported = 0, featuresSkipped = 0, tasksSkipped = 0;
+
+    for (const f of features) {
+      const s = sel[f.id];
+      if (!s || !s.checked) continue;
+
+      const prefix = `[${f.id}]`;
+      let featureRecord = state.features.find((x) => x.name.startsWith(prefix));
+      if (featureRecord) {
+        featuresSkipped++;
+      } else {
+        featureRecord = {
+          id: uid('f'),
+          name: `${prefix} ${f.fields['System.Title'] || ''}`.trim(),
+          color: GROUP_COLORS[Math.floor(Math.random() * GROUP_COLORS.length)],
+          description: stripHtml(f.fields['System.Description'] || ''),
+        };
+        state.features.push(featureRecord);
+        featuresImported++;
+      }
+
+      const children = childrenByFeature[f.id] || [];
+      for (const c of children) {
+        if (!s.children[c.id]) continue;
+        const cPrefix = `[${c.id}]`;
+        if (state.tasks.find((t) => t.title.startsWith(cPrefix))) {
+          tasksSkipped++;
+          continue;
+        }
+        const effort = c.fields['Microsoft.VSTS.Scheduling.Effort']
+          || c.fields['Microsoft.VSTS.Scheduling.OriginalEstimate']
+          || 1;
+        state.tasks.push({
+          id: uid('t'),
+          title: `${cPrefix} ${c.fields['System.Title'] || ''}`.trim(),
+          description: stripHtml(c.fields['System.Description'] || ''),
+          estimateDays: Math.max(0.5, Number(effort) || 1),
+          executionOrder: state.tasks.length + 1,
+          status: mapAzureState(c.fields['System.State']),
+          foundationTask: false,
+          parallelDevelopers: 1,
+          dependencies: [],
+          featureId: featureRecord.id,
+          startDate: null,
+          endDate: null,
+          priority: 'Média',
+          criticalTask: false,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          assignedDeveloperIds: [],
+        });
+        tasksImported++;
+      }
+    }
+
+    validateState();
+    persistState();
+    return { featuresImported, tasksImported, featuresSkipped, tasksSkipped };
+  }
+
+  // ============================================================================
   // INIT
   // ============================================================================
 
@@ -3097,6 +3638,10 @@
     // storage button
     const storageBtn = document.getElementById('storage-btn');
     if (storageBtn) storageBtn.addEventListener('click', onStorageButtonClick);
+
+    // azure devops importer
+    const azureBtn = document.getElementById('azure-import-btn');
+    if (azureBtn) azureBtn.addEventListener('click', openAzureImportModal);
 
     render();
     refreshIcons();

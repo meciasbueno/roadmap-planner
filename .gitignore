@@ -50,3 +50,5 @@ debug*.png
 
 # Banco de dados local (arquivos JSON com dados da aplicação)
 database/
+database-dev/
+database-prod/
