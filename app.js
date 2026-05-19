@@ -1612,6 +1612,7 @@
           <button class="btn btn-secondary btn-sm" id="today-btn"><i data-lucide="locate-fixed"></i>Hoje</button>
           <div class="gantt-legend">
             <span class="gantt-legend-item"><span class="gantt-legend-swatch" style="background:linear-gradient(135deg,#7c5cff,#6d4ff0)"></span>Tarefa</span>
+            <span class="gantt-legend-item"><span class="gantt-legend-swatch" style="background:linear-gradient(135deg,#64748b,#475569)"></span>Finalizada</span>
             <span class="gantt-legend-item"><span class="gantt-legend-swatch" style="background:repeating-linear-gradient(45deg,#ef4444,#ef4444 5px,rgba(0,0,0,0.3) 5px,rgba(0,0,0,0.3) 10px)"></span>Bloqueada</span>
             <span class="gantt-legend-item"><span class="gantt-legend-swatch" style="background:rgba(251,113,133,0.7);box-shadow:0 0 0 2px rgba(251,113,133,0.3)"></span>Crítica</span>
             <span class="gantt-legend-item">★ Foundation</span>
@@ -1623,13 +1624,15 @@
             ${sortedTasks.map((t) => {
               const g = getFeature(t.featureId);
               const devs = (t.assignedDeveloperIds || []).map((did) => state.developers.find((x) => x.id === did)).filter(Boolean);
+              const isDone = t.status === 'Finalizado';
               return `
-                <div class="gantt-sidebar-row" data-task-id="${t.id}">
+                <div class="gantt-sidebar-row ${isDone ? 'done' : ''}" data-task-id="${t.id}">
                   <div class="gantt-sidebar-row-group" style="--group-color:${g ? g.color : '#7c5cff'}"></div>
                   <div class="gantt-sidebar-row-title">
+                    ${isDone ? '<i data-lucide="check-circle-2" class="gantt-sidebar-row-check" style="width:13px;height:13px;"></i>' : ''}
                     ${t.foundationTask ? '<i data-lucide="gem" style="width:11px;height:11px;color:#c4b5fd"></i>' : ''}
-                    ${t.criticalTask ? '<i data-lucide="flame" style="width:11px;height:11px;color:#fda4af"></i>' : ''}
-                    <span style="overflow:hidden;text-overflow:ellipsis;flex:1;">${escapeHtml(t.title)}</span>
+                    ${t.criticalTask && !isDone ? '<i data-lucide="flame" style="width:11px;height:11px;color:#fda4af"></i>' : ''}
+                    <span class="gantt-sidebar-row-title-text" style="overflow:hidden;text-overflow:ellipsis;flex:1;">${escapeHtml(t.title)}</span>
                   </div>
                   <div class="gantt-row-avatars">
                     ${devs.slice(0, 3).map((d) => `<span class="avatar sm" title="${escapeHtml(d.name)}" style="--avatar-color:${d.color || '#7c5cff'}">${initials(d.name)}</span>`).join('')}
@@ -1832,14 +1835,16 @@
 
       const hasConflict = (sch.conflicts || []).length > 0;
       const pinClass = sch.endForced ? 'pinned-end' : sch.startForced ? 'pinned-start' : '';
+      const isDone = t.status === 'Finalizado';
       return `
         <div class="gantt-row" style="height:${rowHeight}px; position:relative;">
           <div
-            class="gantt-bar ${sch.blocked ? 'blocked' : ''} ${t.criticalTask ? 'critical' : ''} ${t.foundationTask ? 'foundation' : ''} ${statusClass(t.status)} ${t.status === 'Finalizado' ? 'finalizado' : ''} ${pinClass} ${hasConflict ? 'has-conflict' : ''}"
+            class="gantt-bar ${sch.blocked ? 'blocked' : ''} ${t.criticalTask ? 'critical' : ''} ${t.foundationTask ? 'foundation' : ''} ${statusClass(t.status)} ${isDone ? 'finalizado' : ''} ${pinClass} ${hasConflict ? 'has-conflict' : ''}"
             data-task-id="${t.id}"
             style="left:${left}px; top:7px; width:${w}px; --bar-color:${barColor}; display:flex; align-items:center;"
           >
-            ${dayWidth >= 8 && w > 40 ? `<div class="gantt-bar-progress" style="width:${progress}%"></div>` : ''}
+            ${dayWidth >= 8 && w > 40 && !isDone ? `<div class="gantt-bar-progress" style="width:${progress}%"></div>` : ''}
+            ${isDone ? '<i data-lucide="check" class="gantt-bar-done-icon" style="width:13px;height:13px;"></i>' : ''}
             ${barContent}
             ${sch.endForced && w > 18 ? '<i data-lucide="pin" class="gantt-bar-pin" style="width:11px;height:11px;"></i>' : ''}
           </div>

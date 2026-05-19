@@ -1333,6 +1333,32 @@ body {
   flex-shrink: 0;
 }
 
+/* Completed task row: neutral slate tint, slate check icon, strikethrough
+   title in muted text. Pairs with the slate bar on the right. */
+.gantt-sidebar-row.done {
+  background: rgba(100, 116, 139, 0.06);
+}
+
+.gantt-sidebar-row.done:hover {
+  background: rgba(100, 116, 139, 0.12);
+}
+
+.gantt-sidebar-row.done .gantt-sidebar-row-group {
+  background: #64748b;
+}
+
+.gantt-sidebar-row.done .gantt-sidebar-row-title-text {
+  text-decoration: line-through;
+  text-decoration-thickness: 1.5px;
+  text-decoration-color: rgba(100, 116, 139, 0.55);
+  color: var(--text-muted);
+}
+
+.gantt-sidebar-row-check {
+  color: #64748b;
+  flex-shrink: 0;
+}
+
 .gantt-scroll {
   overflow: auto;
   position: relative;
@@ -1528,10 +1554,54 @@ body {
   color: rgba(255, 255, 255, 0.95);
 }
 
+/* Completed tasks: neutral slate, white check, strikethrough text. The thick
+   left border keeps the original feature color visible for context. The
+   neutral palette + check icon make the "done" state unmistakable without
+   competing visually with active/critical bars. */
 .gantt-bar.finalizado {
-  opacity: 0.55;
-  filter: saturate(0.7);
+  background: linear-gradient(135deg, #64748b 0%, #475569 100%);
+  border-left: 4px solid var(--bar-color, #7c5cff);
+  padding-left: 6px;
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.14) inset,
+    0 0 0 1px rgba(100, 116, 139, 0.55),
+    0 4px 12px rgba(0, 0, 0, 0.25);
+  opacity: 1;
+  filter: none;
 }
+
+.gantt-bar.finalizado > span {
+  text-decoration: line-through;
+  text-decoration-thickness: 1.5px;
+  text-decoration-color: rgba(255, 255, 255, 0.7);
+}
+
+.gantt-bar-done-icon {
+  flex-shrink: 0;
+  margin-right: 4px;
+  color: white;
+  background: rgba(255, 255, 255, 0.22);
+  border-radius: 50%;
+  padding: 1px;
+  position: relative;
+  z-index: 1;
+}
+
+.gantt-bar.finalizado:hover {
+  box-shadow:
+    0 1px 0 rgba(255, 255, 255, 0.18) inset,
+    0 8px 20px rgba(0, 0, 0, 0.35),
+    0 0 0 2px #94a3b8;
+}
+
+/* Critical/blocked override the bar background when the task isn't finished —
+   but a finalized task always reads as "done" first, so we strip those
+   decorations. */
+.gantt-bar.finalizado.blocked {
+  background: linear-gradient(135deg, #64748b 0%, #475569 100%);
+}
+
+.gantt-bar.finalizado.critical::before { display: none; }
 
 .gantt-bar.blocked {
   background: repeating-linear-gradient(
